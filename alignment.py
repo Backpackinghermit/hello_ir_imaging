@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 import math
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFilter
 
 
 OVERLAY_MODES = [
@@ -134,19 +134,163 @@ def render_overlay(
     return Image.blend(rgb, ir_l.convert("RGB"), alpha)
 
 
-def _edge_magnitude(arr: np.ndarray) -> np.ndarray:
-    """Compute normalized finite-difference edge magnitude for phase correlation."""
-    arr_f = arr.astype(np.float32)
-    gx = np.zeros_like(arr_f)
-    gy = np.zeros_like(arr_f)
-    gx[:, :-1] = arr_f[:, 1:] - arr_f[:, :-1]
-    gy[:-1, :] = arr_f[1:, :] - arr_f[:-1, :]
-    mag = np.hypot(gx, gy)
-    mag -= mag.mean()
-    std = mag.std()
-    if std > 1e-6:
-        mag /= std
-    return mag
+def _smoothed_grad_mag(img: Image.Image, blur_radius: float = 1.5) -> np.ndarray:
+    """Compute Gaussian-smoothed gradient magnitude emphasizing structural edges."""
+    blurred = img.convert("L").filter(ImageFilter.GaussianBlur(radius=blur_radius))
+    arr = np.asarray(blurred, dtype=np.float32)
+    gx = np.zeros_like(arr)
+    gy = np.zeros_like(arr)
+    gx[:, 1:-1] = 0.5 * (arr[:, 2:] - arr[:, :-2])
+    gy[1:-1, :] = 0.5 * (arr[2:, :] - arr[:-2, :])
+    return np.hypot(gx, gy)
+
+
+def _edge_taper_mask(h: int, w: int, margin: int = 6) -> np.ndarray:
+    """Create a 2D mask that zeros out border artifacts and tapers smoothly."""
+    wy = np.ones(h, dtype=np.float32)
+    wx = np.ones(w, dtype=np.float32)
+    m_y = min(margin, h // 4)
+    m_x = min(margin, w // 4)
+    if m_y > 0:
+        ramp_y = 0.5 * (1.0 - np.cos(np.pi * np.arange(m_y, dtype=np.float32) / m_y))
+        wy[:m_y] = ramp_y
+        wy[-m_y:] = ramp_y[::-1]
+    if m_x > 0:
+        ramp_x = 0.5 * (1.0 - np.cos(np.pi * np.arange(m_x, dtype=np.float32) / m_x))
+        wx[:m_x] = ramp_x
+        wx[-m_x:] = ramp_x[::-1]
+    return wy[:, None] * wx[None, :]
+
+
+def _correlate_grad_shift(
+    rgb_grad: np.ndarray,
+    ir_grad: np.ndarray,
+    max_dx: int,
+    max_dy: int,
+) -> tuple[float, float, float]:
+    """Find (dx, dy, score) maximizing linear cross-correlation of gradient maps."""
+    th, tw = rgb_grad.shape
+    ih, iw = ir_grad.shape
+
+    # Pad to avoid circular wraparound artifacts.
+    fh = 1 << int(np.ceil(np.log2(th + ih)))
+    fw = 1 << int(np.ceil(np.log2(tw + iw)))
+
+    f_rgb = np.fft.rfft2(rgb_grad, s=(fh, fw))
+    f_ir = np.fft.rfft2(ir_grad, s=(fh, fw))
+    corr = np.fft.irfft2(f_rgb * np.conj(f_ir), s=(fh, fw))
+
+    # Shift (0, 0) corresponds to centering IR inside RGB:
+    # top-left of IR at (ox, oy) = ((tw - iw) / 2, (th - ih) / 2).
+    base_x = (tw - iw) / 2.0
+    base_y = (th - ih) / 2.0
+
+    best_score = -1.0
+    best_dx = 0.0
+    best_dy = 0.0
+
+    norm = float(np.sqrt(np.sum(ir_grad**2) * np.sum(rgb_grad**2)) + 1e-8)
+
+    for dy in range(-max_dy, max_dy + 1):
+        oy = int(round(base_y + dy))
+        cy = oy % fh
+        row = corr[cy]
+        for dx in range(-max_dx, max_dx + 1):
+            ox = int(round(base_x + dx))
+            val = float(row[ox % fw])
+            if val > best_score:
+                best_score = val
+                best_dx = float(dx)
+                best_dy = float(dy)
+
+    return best_dx, best_dy, best_score / norm
+
+
+def estimate_alignment(
+    rgb_img: Image.Image,
+    ir_img: Image.Image,
+    params: AlignmentParams,
+) -> tuple[float, float, float]:
+    """Estimate (dx, dy, scale) to align IR edges onto RGB edges via multi-scale correlation."""
+    tw, th = rgb_img.size
+    iw, ih = ir_img.size
+    if tw == 0 or th == 0 or iw == 0 or ih == 0:
+        return params.dx, params.dy, params.scale
+
+    # Work at ~half resolution for coarse multi-scale search, then refine at full res.
+    ds = 2 if max(tw, th) >= 480 else 1
+    stw, sth = max(64, tw // ds), max(64, th // ds)
+    rgb_small = rgb_img.resize((stw, sth), Image.Resampling.BILINEAR)
+    rgb_grad_s = _smoothed_grad_mag(rgb_small, blur_radius=1.2)
+    rgb_grad_s = np.maximum(0.0, rgb_grad_s - rgb_grad_s.mean())
+
+    ir_base_full = ir_img.convert("L")
+    if abs(params.angle_deg) > 1e-3:
+        ir_base_full = ir_base_full.rotate(
+            -params.angle_deg, resample=Image.Resampling.BILINEAR, expand=False, fillcolor=0
+        )
+
+    base_scale_s = min(stw / iw, sth / ih)
+    max_dx_s = max(8, int(stw * 0.15))
+    max_dy_s = max(8, int(sth * 0.15))
+
+    coarse_scales = [0.80, 0.88, 0.94, 1.00, 1.06, 1.12, 1.20]
+    if all(abs(params.scale - s) > 0.04 for s in coarse_scales):
+        coarse_scales.append(params.scale)
+
+    best_scale = params.scale
+    best_score = -1.0
+
+    rgb_grad_s = rgb_grad_s - rgb_grad_s.mean()
+
+    for sc in coarse_scales:
+        total_s = max(0.05, base_scale_s * sc)
+        siw = max(16, int(round(iw * total_s)))
+        sih = max(16, int(round(ih * total_s)))
+        ir_resized = ir_base_full.resize((siw, sih), Image.Resampling.BILINEAR)
+        ir_grad = _smoothed_grad_mag(ir_resized, blur_radius=1.2)
+        mask = _edge_taper_mask(sih, siw, margin=6)
+        ir_grad = (ir_grad - ir_grad.mean()) * mask
+        _, _, score = _correlate_grad_shift(rgb_grad_s, ir_grad, max_dx_s, max_dy_s)
+        if score > best_score:
+            best_score = score
+            best_scale = sc
+
+    # Fine scale refinement around best_scale
+    fine_scales = [
+        max(0.25, min(3.0, best_scale + delta))
+        for delta in (-0.04, -0.02, 0.0, 0.02, 0.04)
+    ]
+    for sc in fine_scales:
+        total_s = max(0.05, base_scale_s * sc)
+        siw = max(16, int(round(iw * total_s)))
+        sih = max(16, int(round(ih * total_s)))
+        ir_resized = ir_base_full.resize((siw, sih), Image.Resampling.BILINEAR)
+        ir_grad = _smoothed_grad_mag(ir_resized, blur_radius=1.2)
+        mask = _edge_taper_mask(sih, siw, margin=6)
+        ir_grad = (ir_grad - ir_grad.mean()) * mask
+        _, _, score = _correlate_grad_shift(rgb_grad_s, ir_grad, max_dx_s, max_dy_s)
+        if score > best_score:
+            best_score = score
+            best_scale = sc
+
+    # Final full-resolution translation pass at best_scale
+    rgb_grad_f = _smoothed_grad_mag(rgb_img, blur_radius=1.5)
+    rgb_grad_f = rgb_grad_f - rgb_grad_f.mean()
+
+    base_scale_f = min(tw / iw, th / ih)
+    total_f = max(0.05, base_scale_f * best_scale)
+    fiw = max(16, int(round(iw * total_f)))
+    fih = max(16, int(round(ih * total_f)))
+    ir_full = ir_base_full.resize((fiw, fih), Image.Resampling.BILINEAR)
+    ir_grad_f = _smoothed_grad_mag(ir_full, blur_radius=1.5)
+    mask_f = _edge_taper_mask(fih, fiw, margin=8)
+    ir_grad_f = (ir_grad_f - ir_grad_f.mean()) * mask_f
+
+    dx, dy, _ = _correlate_grad_shift(
+        rgb_grad_f, ir_grad_f, max(16, int(tw * 0.15)), max(16, int(th * 0.15))
+    )
+    return dx, dy, best_scale
 
 
 def estimate_translation(
@@ -155,24 +299,5 @@ def estimate_translation(
     params: AlignmentParams,
 ) -> tuple[float, float]:
     """Estimate (dx, dy) translation to align IR edges onto RGB edges."""
-    tw, th = rgb_img.size
-    # Render IR at current scale/angle with zero translation
-    neutral = AlignmentParams(dx=0.0, dy=0.0, scale=params.scale, angle_deg=params.angle_deg)
-    ir_scaled = transform_ir_to_rgb(ir_img, (tw, th), neutral)
-
-    rgb_edges = _edge_magnitude(np.asarray(rgb_img.convert("L")))
-    ir_edges = _edge_magnitude(np.asarray(ir_scaled))
-
-    f_rgb = np.fft.rfft2(rgb_edges)
-    f_ir = np.fft.rfft2(ir_edges)
-    cross = f_rgb * np.conj(f_ir)
-    denom = np.abs(cross) + 1e-8
-    corr = np.fft.irfft2(cross / denom, s=rgb_edges.shape)
-
-    max_y, max_x = np.unravel_index(np.argmax(corr), corr.shape)
-    if max_y > th // 2:
-        max_y -= th
-    if max_x > tw // 2:
-        max_x -= tw
-
-    return float(max_x), float(max_y)
+    dx, dy, _ = estimate_alignment(rgb_img, ir_img, params)
+    return dx, dy
