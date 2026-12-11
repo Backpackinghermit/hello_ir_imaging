@@ -8,7 +8,7 @@ import sys
 import time
 from typing import Optional
 
-from PIL import Image, ImageStat
+from PIL import Image, ImageOps, ImageStat
 from PyQt6.QtCore import QMimeData, QPoint, QRect, QSize, Qt, QThread, pyqtSignal
 from PyQt6.QtGui import (
     QColor,
@@ -28,15 +28,18 @@ from PyQt6.QtWidgets import (
     QApplication,
     QComboBox,
     QDialog,
+    QDialogButtonBox,
     QFileDialog,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMessageBox,
     QPushButton,
     QSlider,
+    QStackedWidget,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -188,6 +191,10 @@ class RgbStreamWorker(QThread):
         proc = self._proc
         if proc is not None and proc.poll() is None:
             proc.terminate()
+            try:
+                proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
 
     def run(self) -> None:
         w, h = self.mode.width, self.mode.height
@@ -743,6 +750,94 @@ class SpectrumPlotWidget(QWidget):
             painter.drawEllipse(int(px - 4), int(py - 4), 8, 8)
 
 
+class OpenImagesDialog(QDialog):
+    """Dialog to pick an RGB image and an IR image from disk."""
+
+    IMAGE_FILTER = "Images (*.png *.jpg *.jpeg *.tif *.tiff *.bmp);;All Files (*)"
+
+    def __init__(
+        self, start_dir: str, parent: Optional[QWidget] = None
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Open RGB + IR Images")
+        self.setModal(True)
+        self.resize(520, 150)
+        self.last_dir = start_dir
+
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        layout.addLayout(form)
+
+        self.rgb_edit = QLineEdit()
+        self.rgb_edit.setPlaceholderText("Select an RGB image...")
+        rgb_browse = QPushButton("Browse...")
+        rgb_browse.clicked.connect(self._browse_rgb)
+        rgb_row = QHBoxLayout()
+        rgb_row.addWidget(self.rgb_edit, 1)
+        rgb_row.addWidget(rgb_browse)
+        form.addRow("RGB Image:", rgb_row)
+
+        self.ir_edit = QLineEdit()
+        self.ir_edit.setPlaceholderText("Select an IR image...")
+        ir_browse = QPushButton("Browse...")
+        ir_browse.clicked.connect(self._browse_ir)
+        ir_row = QHBoxLayout()
+        ir_row.addWidget(self.ir_edit, 1)
+        ir_row.addWidget(ir_browse)
+        form.addRow("IR Image:", ir_row)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        self.ok_btn = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        self.ok_btn.setEnabled(False)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+        self.rgb_edit.textChanged.connect(self._validate)
+        self.ir_edit.textChanged.connect(self._validate)
+
+    def _browse_rgb(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Select RGB Image", self.last_dir, self.IMAGE_FILTER
+        )
+        if not path:
+            return
+        self.last_dir = os.path.dirname(path)
+        self.rgb_edit.setText(path)
+        if not self.ir_edit.text().strip():
+            for src, dst in (("_rgb.", "_ir."), ("_RGB.", "_IR.")):
+                candidate = path.replace(src, dst)
+                if candidate != path and os.path.isfile(candidate):
+                    self.ir_edit.setText(candidate)
+                    break
+
+    def _browse_ir(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Select IR Image", self.last_dir, self.IMAGE_FILTER
+        )
+        if not path:
+            return
+        self.last_dir = os.path.dirname(path)
+        self.ir_edit.setText(path)
+        if not self.rgb_edit.text().strip():
+            for src, dst in (("_ir.", "_rgb."), ("_IR.", "_RGB.")):
+                candidate = path.replace(src, dst)
+                if candidate != path and os.path.isfile(candidate):
+                    self.rgb_edit.setText(candidate)
+                    break
+
+    def _validate(self) -> None:
+        ok = os.path.isfile(self.rgb_edit.text().strip()) and os.path.isfile(
+            self.ir_edit.text().strip()
+        )
+        self.ok_btn.setEnabled(ok)
+
+    def paths(self) -> tuple[str, str]:
+        return self.rgb_edit.text().strip(), self.ir_edit.text().strip()
+
+
 class DualCameraWindow(QMainWindow):
     """Main application window for dual RGB + IR camera capture and alignment."""
 
@@ -766,7 +861,6 @@ class DualCameraWindow(QMainWindow):
 
         self._build_ui()
         self.refresh_cameras()
-        self.start_live_stream()
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -790,6 +884,10 @@ class DualCameraWindow(QMainWindow):
         self.refresh_btn = QPushButton("Refresh Devices")
         self.refresh_btn.clicked.connect(self.refresh_cameras)
 
+        self.open_btn = QPushButton("Open Images...")
+        self.open_btn.setToolTip("Open existing RGB and IR image files from disk")
+        self.open_btn.clicked.connect(self.open_images_dialog)
+
         self.pick_ir_btn = QPushButton("Switch IR Frame")
         self.pick_ir_btn.setEnabled(False)
         self.pick_ir_btn.setToolTip(
@@ -797,7 +895,7 @@ class DualCameraWindow(QMainWindow):
         )
         self.pick_ir_btn.clicked.connect(self.pick_ir_frame)
 
-        self.live_btn = QPushButton("Live RGB")
+        self.live_btn = QPushButton("Viewer")
         self.live_btn.setCheckable(True)
         self.live_btn.setStyleSheet(
             "QPushButton { background-color: #374151; color: white; font-weight: bold; padding: 6px 12px; }"
@@ -820,6 +918,7 @@ class DualCameraWindow(QMainWindow):
         cam_bar.addWidget(self.ir_combo, 2)
         cam_bar.addWidget(self.ir_mode_combo, 1)
         cam_bar.addWidget(self.refresh_btn)
+        cam_bar.addWidget(self.open_btn)
         cam_bar.addWidget(self.pick_ir_btn)
         cam_bar.addWidget(self.live_btn)
         cam_bar.addWidget(self.capture_btn)
@@ -831,10 +930,50 @@ class DualCameraWindow(QMainWindow):
         self.tabs = QTabWidget()
         body_layout.addWidget(self.tabs, 3)
 
-        self.live_view = ScaledImageView(
-            "RGB livestream stopped.\nClick 'Live RGB' to preview framing."
+        self.live_stack = QStackedWidget()
+        self.live_landing = QWidget()
+        self.live_landing.setStyleSheet(
+            "QWidget { background-color: #16181d; border: 1px solid #2c303a; }"
         )
-        self.tabs.addTab(self.live_view, "Live RGB")
+        landing_layout = QVBoxLayout(self.live_landing)
+        landing_layout.addStretch(1)
+
+        landing_title = QLabel("Start a camera stream or load saved RGB + IR images")
+        landing_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        landing_title.setStyleSheet("color: #d1d5db; font-size: 14px; border: none;")
+        landing_layout.addWidget(landing_title)
+        landing_layout.addSpacing(14)
+
+        landing_btns = QHBoxLayout()
+        landing_btns.addStretch(1)
+
+        self.landing_open_cam_btn = QPushButton("Open Camera")
+        self.landing_open_cam_btn.setStyleSheet(
+            "QPushButton { background-color: #16a34a; color: white; font-weight: bold; "
+            "font-size: 14px; padding: 12px 24px; border-radius: 6px; border: none; }"
+            "QPushButton:hover { background-color: #15803d; }"
+        )
+        self.landing_open_cam_btn.clicked.connect(self.start_live_stream)
+
+        self.landing_load_btn = QPushButton("Load Images")
+        self.landing_load_btn.setStyleSheet(
+            "QPushButton { background-color: #2563eb; color: white; font-weight: bold; "
+            "font-size: 14px; padding: 12px 24px; border-radius: 6px; border: none; }"
+            "QPushButton:hover { background-color: #1d4ed8; }"
+        )
+        self.landing_load_btn.clicked.connect(self.open_images_dialog)
+
+        landing_btns.addWidget(self.landing_open_cam_btn)
+        landing_btns.addSpacing(12)
+        landing_btns.addWidget(self.landing_load_btn)
+        landing_btns.addStretch(1)
+        landing_layout.addLayout(landing_btns)
+        landing_layout.addStretch(1)
+
+        self.live_view = ScaledImageView("Starting RGB livestream...")
+        self.live_stack.addWidget(self.live_landing)
+        self.live_stack.addWidget(self.live_view)
+        self.tabs.addTab(self.live_stack, "Viewer")
 
         self.overlay_view = InteractiveOverlayView(
             "Click 'Capture Pair' to capture RGB + IR images.\n"
@@ -844,7 +983,7 @@ class DualCameraWindow(QMainWindow):
         self.overlay_view.wheel_scale.connect(self._on_canvas_wheel)
         self.overlay_view.zoom_changed.connect(self._on_view_zoom_changed)
         self.overlay_view.sample_clicked.connect(self._on_sample_picked)
-        self.tabs.addTab(self.overlay_view, "Overlay & Align")
+        self.tabs.addTab(self.overlay_view, "Overlay/Align")
 
         swap_widget = QWidget()
         swap_layout = QHBoxLayout(swap_widget)
@@ -867,7 +1006,7 @@ class DualCameraWindow(QMainWindow):
         align_group = QGroupBox("IR Alignment (Drag / Scroll on Image)")
         align_layout = QVBoxLayout(align_group)
         align_btns = QHBoxLayout()
-        self.auto_align_btn = QPushButton("Auto-Align (Edges)")
+        self.auto_align_btn = QPushButton("AutoAlign")
         self.auto_align_btn.clicked.connect(self.auto_align)
         self.reset_align_btn = QPushButton("Reset")
         self.reset_align_btn.clicked.connect(self.reset_alignment)
@@ -1015,7 +1154,8 @@ class DualCameraWindow(QMainWindow):
 
         self.live_btn.setChecked(True)
         self.live_btn.setText("Stop Live")
-        self.tabs.setCurrentWidget(self.live_view)
+        self.tabs.setCurrentWidget(self.live_stack)
+        self.live_stack.setCurrentWidget(self.live_view)
         self.statusBar().showMessage(
             f"Streaming RGB {rgb_cam.device} ({rgb_mode.label})..."
         )
@@ -1032,7 +1172,8 @@ class DualCameraWindow(QMainWindow):
             # Give the UVC driver a brief moment to release the device before re-opening.
             time.sleep(0.15)
         self.live_btn.setChecked(False)
-        self.live_btn.setText("Live RGB")
+        self.live_btn.setText("Viewer")
+        self.live_stack.setCurrentWidget(self.live_landing)
 
     def _on_stream_failed(self, msg: str) -> None:
         self.stop_live_stream()
@@ -1197,6 +1338,44 @@ class DualCameraWindow(QMainWindow):
     def reset_alignment(self) -> None:
         self.align_params = AlignmentParams()
         self._update_overlay()
+
+    def open_images_dialog(self) -> None:
+        self.stop_live_stream()
+        dlg = OpenImagesDialog(self.last_save_dir, parent=self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        rgb_path, ir_path = dlg.paths()
+        self.last_save_dir = os.path.dirname(rgb_path)
+        try:
+            self.load_image_pair(rgb_path, ir_path)
+        except Exception as exc:
+            QMessageBox.critical(self, "Open Error", f"Failed to load images:\n{exc}")
+
+    def load_image_pair(self, rgb_path: str, ir_path: str) -> None:
+        self.stop_live_stream()
+        max_dim = 1600
+        with Image.open(rgb_path) as im_rgb:
+            rgb_img = ImageOps.exif_transpose(im_rgb).convert("RGB")
+        if max(rgb_img.size) > max_dim:
+            rgb_img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+
+        with Image.open(ir_path) as im_ir:
+            ir_img = ImageOps.exif_transpose(im_ir).convert("L")
+        if max(ir_img.size) > max_dim:
+            ir_img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+
+        self.ir_candidates = []
+        self.pick_ir_btn.setEnabled(False)
+        self.align_params = AlignmentParams()
+        self.rgb_image = rgb_img
+        self.ir_image = ir_img
+        self.sample_point = (rgb_img.size[0] // 2, rgb_img.size[1] // 2)
+        self._update_overlay()
+        self.tabs.setCurrentWidget(self.overlay_view)
+        self.statusBar().showMessage(
+            f"Loaded RGB {rgb_img.size[0]}x{rgb_img.size[1]} + "
+            f"IR {ir_img.size[0]}x{ir_img.size[1]}"
+        )
 
     def save_all(self) -> None:
         if self.rgb_image is None or self.ir_image is None or self.overlay_image is None:

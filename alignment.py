@@ -182,26 +182,18 @@ def _correlate_grad_shift(
 
     # Shift (0, 0) corresponds to centering IR inside RGB:
     # top-left of IR at (ox, oy) = ((tw - iw) / 2, (th - ih) / 2).
-    base_x = (tw - iw) / 2.0
-    base_y = (th - ih) / 2.0
-
-    best_score = -1.0
-    best_dx = 0.0
-    best_dy = 0.0
+    base_x = int(round((tw - iw) / 2.0))
+    base_y = int(round((th - ih) / 2.0))
 
     norm = float(np.sqrt(np.sum(ir_grad**2) * np.sum(rgb_grad**2)) + 1e-8)
 
-    for dy in range(-max_dy, max_dy + 1):
-        oy = int(round(base_y + dy))
-        cy = oy % fh
-        row = corr[cy]
-        for dx in range(-max_dx, max_dx + 1):
-            ox = int(round(base_x + dx))
-            val = float(row[ox % fw])
-            if val > best_score:
-                best_score = val
-                best_dx = float(dx)
-                best_dy = float(dy)
+    ys = (np.arange(-max_dy, max_dy + 1) + base_y) % fh
+    xs = (np.arange(-max_dx, max_dx + 1) + base_x) % fw
+    window = corr[np.ix_(ys, xs)]
+    iy, ix = np.unravel_index(np.argmax(window), window.shape)
+    best_score = float(window[iy, ix])
+    best_dx = float(ix - max_dx)
+    best_dy = float(iy - max_dy)
 
     return best_dx, best_dy, best_score / norm
 
