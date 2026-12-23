@@ -1,14 +1,14 @@
 # hello_ir_imaging
 
-Dual visible (RGB) + near-infrared (NIR) capture, registration, and multiband visualization for Windows Hello–capable webcams on Linux.
+Dual visible (RGB) + near-infrared (NIR) capture, registration, and multiband visualization for Windows Hello–capable webcams on **Linux** and **Windows**.
 
 Built to make accessible multiband imaging—such as viewing underdrawings, detecting overpaint/retouching, and comparing visible vs. 850 nm reflectivity—practical for cultural heritage conservation and research using everyday integrated or USB Windows Hello webcams.
 
 ## Key Features
 
-- **Native GStreamer + V4L2 Backend (`hello_ir.camera`)**:
-  - Automatic V4L2 discovery with numeric `/dev/videoN` sorting and USB `bus_info` pairing so RGB and IR sensors on the same webcam auto-select together.
-  - Native PyGObject `Gst.appsink` streaming and capture (with automatic `gst-launch-1.0` CLI fallback), real frame timeouts, and graceful sequential fallback on USB bandwidth contention.
+- **Cross-Platform Camera Backend (`hello_ir.camera`)**:
+  - **Linux**: Automatic V4L2 discovery with numeric `/dev/videoN` sorting, USB `bus_info` pairing, and native PyGObject `Gst.appsink` streaming/capture (with automatic `gst-launch-1.0` CLI fallback).
+  - **Windows 10/11**: Native PyWinRT `MediaFrameSourceGroup` / `MediaFrameReader` backend that unlocks Windows Hello `MediaFrameSourceKind.INFRARED` sensors directly (plus automatic OpenCV `CAP_MSMF` fallback for standard UVC webcams).
   - **Live RGB, Live IR, or Dual RGB + IR Preview** with live FPS readouts (plus optional strobe-split **VIIL** live preview).
   - **IR Reflection & VIIL Fluorescence Mode**: optional **VIIL** toggle in the toolbar separates strobed IR bursts into **IR Reflection** (brighter, emitter ON) and **VIIL** (Visible-Induced IR Luminescence — darker, emitter OFF), flowing through the Viewer, Alignment/Overlay, Channel Swap (`VIIL` band), and Export pipelines.
 - **Fast Registration & Visualization (`hello_ir.imaging`)**:
@@ -21,6 +21,15 @@ Built to make accessible multiband imaging—such as viewing underdrawings, dete
   - One-click **Export** saves `rgb`, `ir`, `viil` (when enabled), and every queued channel swap image.
 
 ## Quick Start
+
+### Dependencies (Windows 10/11)
+
+- Download the standalone `HelloIRImaging.exe` from GitHub Actions artifacts or Releases (built automatically by `.github/workflows/build-windows.yml` on pushes to `main` and `v*` tags).
+- Or run from source with Python 3.11+:
+  ```powershell
+  pip install .
+  python app.py
+  ```
 
 ### Dependencies (Linux)
 

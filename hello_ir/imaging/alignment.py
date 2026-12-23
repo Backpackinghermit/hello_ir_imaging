@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass
 import json
 import math
 import os
+import sys
 from typing import Any, Optional
 
 import numpy as np
@@ -359,7 +360,12 @@ def estimate_alignment(
 
 
 def _default_presets_path() -> str:
-    base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    if sys.platform == "win32":
+        base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    else:
+        base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(
+            os.path.expanduser("~"), ".config"
+        )
     return os.path.join(base, "hello_ir_imaging", "alignment_presets.json")
 
 

@@ -40,8 +40,8 @@ from hello_ir.camera import (
     CameraMode,
     CapturePairResult,
     IrFrameSet,
+    backend_name,
     discover_cameras,
-    gst_native_available,
     pick_default_mode,
     pick_default_pair,
 )
@@ -66,10 +66,16 @@ from hello_ir.ui.workers import AutoAlignWorker, CaptureWorker, LiveStreamWorker
 
 def _find_icon_path() -> Optional[str]:
     here = os.path.dirname(os.path.abspath(__file__))
-    candidates = [
-        os.path.join(here, "..", "..", "icon.png"),
-        os.path.join(os.getcwd(), "icon.png"),
-    ]
+    candidates: list[str] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(os.path.join(meipass, "icon.png"))
+    candidates.extend(
+        [
+            os.path.join(here, "..", "..", "icon.png"),
+            os.path.join(os.getcwd(), "icon.png"),
+        ]
+    )
     for path in candidates:
         norm = os.path.normpath(path)
         if os.path.isfile(norm):
@@ -194,7 +200,7 @@ class DualCameraWindow(QMainWindow):
         self.ir_mode_combo.currentIndexChanged.connect(self._on_stream_setting_changed)
 
         self.refresh_btn = QPushButton("Refresh")
-        self.refresh_btn.setToolTip("Rescan V4L2 video capture devices")
+        self.refresh_btn.setToolTip("Rescan connected RGB and IR cameras")
         self.refresh_btn.clicked.connect(self.refresh_cameras)
 
         self.viil_mode_cb = QCheckBox("VIIL")
@@ -538,8 +544,7 @@ class DualCameraWindow(QMainWindow):
         swap_layout.addWidget(self.channel_swap_canvas, 1)
         self.tabs.addTab(swap_widget, "Channel Swap")
 
-        backend_tag = "Native GStreamer" if gst_native_available() else "gst-launch CLI"
-        self.statusBar().showMessage(f"Ready • Backend: {backend_tag}")
+        self.statusBar().showMessage(f"Ready • Backend: {backend_name()}")
 
     def _setup_shortcuts(self) -> None:
         QShortcut(QKeySequence("Ctrl+O"), self, activated=self.open_images_dialog)
@@ -631,9 +636,8 @@ class DualCameraWindow(QMainWindow):
         self._on_rgb_camera_changed()
         self._on_ir_camera_changed()
 
-        backend_tag = "Native GStreamer" if gst_native_available() else "gst-launch CLI"
         self.statusBar().showMessage(
-            f"Found {len(self.cameras)} V4L2 device(s) • Backend: {backend_tag}"
+            f"Found {len(self.cameras)} camera(s) • Backend: {backend_name()}"
         )
 
     def _populate_modes(self, cam_combo: QComboBox, mode_combo: QComboBox) -> None:

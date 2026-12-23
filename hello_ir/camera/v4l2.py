@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
-import fcntl
 import glob
 import os
 import re
 import struct
+import sys
 from typing import Optional
+
+try:
+    import fcntl
+except ImportError:  # Windows has no fcntl/V4L2
+    fcntl = None  # type: ignore[assignment]
 
 from hello_ir.camera.models import CameraDevice, CameraMode
 
@@ -43,6 +48,8 @@ def _mode_sort_key(mode: CameraMode, is_ir: bool) -> tuple[int, int, int]:
 
 def _query_v4l2_device(device: str) -> Optional[CameraDevice]:
     """Query a /dev/video* node and return CameraDevice if it supports video capture."""
+    if fcntl is None or not sys.platform.startswith("linux"):
+        return None
     try:
         fd = os.open(device, os.O_RDWR | os.O_NONBLOCK)
     except OSError:
@@ -128,6 +135,8 @@ def _query_v4l2_device(device: str) -> Optional[CameraDevice]:
 
 def discover_cameras() -> list[CameraDevice]:
     """Discover all V4L2 video capture devices sorted numerically by /dev/videoN."""
+    if fcntl is None or not sys.platform.startswith("linux"):
+        return []
     devices: list[CameraDevice] = []
     for path in sorted(glob.glob("/dev/video*"), key=_device_sort_key):
         cam = _query_v4l2_device(path)

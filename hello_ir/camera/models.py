@@ -44,6 +44,8 @@ class CameraDevice:
     @property
     def label(self) -> str:
         tag = "IR" if self.is_ir else "RGB"
+        if self.device.startswith(("winrt::", "cv2::")):
+            return f"[{tag}] {self.name}"
         return f"[{tag}] {self.name} ({self.device})"
 
 

@@ -11,6 +11,15 @@ from hello_ir.camera.gst_backend import build_gst_command, build_gst_pipeline_st
 from hello_ir.camera.models import CameraDevice, CameraMode
 from hello_ir.camera.strobe import analyze_ir_candidates
 from hello_ir.camera.v4l2 import _device_sort_key, pick_default_mode, pick_default_pair
+from hello_ir.camera.win_backend import (
+    _normalize_subtype,
+    convert_bgra_to_output,
+    convert_grey16_to_uint8,
+    make_opencv_device_id,
+    make_winrt_device_id,
+    parse_opencv_device_id,
+    parse_winrt_device_id,
+)
 
 
 class TestCameraBackend(unittest.TestCase):
@@ -82,6 +91,41 @@ class TestCameraBackend(unittest.TestCase):
         y16_pipe = build_gst_pipeline_str("/dev/video2", CameraMode("Y16 ", 640, 360), as_grey=True)
         self.assertIn("format=GRAY16_LE", y16_pipe)
         self.assertIn("format=GRAY8", y16_pipe)
+
+    def test_windows_device_ids_labels_and_pixel_conversions(self) -> None:
+        winrt_id = make_winrt_device_id("grp-123", "src-ir-0")
+        self.assertEqual(parse_winrt_device_id(winrt_id), ("grp-123", "src-ir-0"))
+        self.assertIsNone(parse_winrt_device_id("/dev/video0"))
+
+        cv_id = make_opencv_device_id(2, "msmf")
+        self.assertEqual(parse_opencv_device_id(cv_id), ("msmf", 2))
+
+        # Windows device labels should stay clean without raw WinRT GUID paths
+        win_cam = CameraDevice(winrt_id, "Integrated IR Camera", "IR", "cid-1", True, [])
+        self.assertEqual(win_cam.label, "[IR] Integrated IR Camera")
+        lin_cam = CameraDevice("/dev/video2", "ACER IR", "IR", "usb-1", True, [])
+        self.assertEqual(lin_cam.label, "[IR] ACER IR (/dev/video2)")
+
+        # Subtype normalization
+        self.assertEqual(_normalize_subtype("L8"), "GREY")
+        self.assertEqual(_normalize_subtype("L16"), "Y16")
+        self.assertEqual(_normalize_subtype("NV12"), "NV12")
+
+        # 10-bit, 12-bit, and 16-bit IR conversion to uint8
+        arr10 = np.array([[0, 512, 1020]], dtype=np.uint16)
+        self.assertEqual(int(convert_grey16_to_uint8(arr10)[0, 2]), 255)
+        arr12 = np.array([[0, 2048, 4080]], dtype=np.uint16)
+        self.assertEqual(int(convert_grey16_to_uint8(arr12)[0, 2]), 255)
+        arr16 = np.array([[0, 32768, 65280]], dtype=np.uint16)
+        self.assertEqual(int(convert_grey16_to_uint8(arr16)[0, 2]), 255)
+
+        # BGRA -> RGB & BGRA -> GRAY8
+        bgra = np.array([[[10, 100, 200, 255]]], dtype=np.uint8)
+        rgb = convert_bgra_to_output(bgra, as_grey=False)
+        np.testing.assert_array_equal(rgb[0, 0], [200, 100, 10])
+        grey = convert_bgra_to_output(bgra, as_grey=True)
+        self.assertEqual(grey.shape, (1, 1))
+        self.assertGreater(int(grey[0, 0]), 100)
 
 
 if __name__ == "__main__":

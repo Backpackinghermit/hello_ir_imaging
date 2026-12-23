@@ -5,13 +5,13 @@ from __future__ import annotations
 from collections import deque
 import threading
 import time
-from typing import Optional
+from typing import Any, Optional
 
 from PIL import Image
 from PyQt6.QtCore import QThread, pyqtSignal
 from PyQt6.QtGui import QImage
 
-from hello_ir.camera.gst_backend import VideoStream, capture_pair
+from hello_ir.camera import capture_pair, open_video_stream
 from hello_ir.camera.models import CameraMode
 from hello_ir.imaging.alignment import AlignmentParams, estimate_alignment
 from hello_ir.ui.image_utils import numpy_grey_to_qimage, numpy_rgb_to_qimage
@@ -38,7 +38,7 @@ class LiveStreamWorker(QThread):
         self.as_grey = as_grey
         self.split_strobe = split_strobe and as_grey
         self._stop_event = threading.Event()
-        self._stream: Optional[VideoStream] = None
+        self._stream: Any = None
         self._stream_lock = threading.Lock()
 
     def stop(self) -> None:
@@ -49,7 +49,7 @@ class LiveStreamWorker(QThread):
             stream.close()
 
     def run(self) -> None:
-        stream = VideoStream(
+        stream = open_video_stream(
             self.device, self.mode, as_grey=self.as_grey, drop_old=not self.split_strobe
         )
         with self._stream_lock:
