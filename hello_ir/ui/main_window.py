@@ -213,7 +213,7 @@ class DualCameraWindow(QMainWindow):
         self.viil_mode_cb.toggled.connect(self._on_viil_mode_toggled)
 
         self.live_mode_combo = QComboBox()
-        self.live_mode_combo.addItems(["RGB Live", "IR Live", "Dual Live"])
+        self.live_mode_combo.addItems(["All Live", "RGB Live", "IR Live"])
         self.live_mode_combo.setToolTip("Choose which camera(s) to preview live")
         self.live_mode_combo.currentIndexChanged.connect(self._on_stream_setting_changed)
 
@@ -266,7 +266,7 @@ class DualCameraWindow(QMainWindow):
             "color: #f1f5f9; font-size: 16px; font-weight: 700; border: none;"
         )
         landing_sub = QLabel(
-            "Preview RGB/IR live, capture a synchronized pair, or open saved images from disk."
+            "Preview RGB, IR Reflection, and VIIL live, capture images, or open saved images from disk."
         )
         landing_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
         landing_sub.setStyleSheet("color: #94a3b8; font-size: 12px; border: none;")
@@ -686,8 +686,8 @@ class DualCameraWindow(QMainWindow):
         ir_cam: Optional[CameraDevice] = self.ir_combo.currentData()
         ir_mode: Optional[CameraMode] = self.ir_mode_combo.currentData()
 
-        want_rgb = mode_choice in ("RGB Live", "Dual Live")
-        want_ir = mode_choice in ("IR Live", "Dual Live")
+        want_rgb = mode_choice in ("All Live", "RGB Live")
+        want_ir = mode_choice in ("All Live", "IR Live")
         want_viil = want_ir and self.is_viil_enabled()
 
         if want_rgb and (not rgb_cam or not rgb_mode):
@@ -698,6 +698,14 @@ class DualCameraWindow(QMainWindow):
             self.live_btn.setChecked(False)
             QMessageBox.warning(self, "No IR Camera", "Select an IR camera first.")
             return
+
+        same_device = (
+            want_rgb
+            and want_ir
+            and rgb_cam is not None
+            and ir_cam is not None
+            and rgb_cam.device == ir_cam.device
+        )
 
         self.live_rgb_canvas.setVisible(want_rgb)
         self.live_ir_canvas.setVisible(want_ir)
@@ -713,9 +721,15 @@ class DualCameraWindow(QMainWindow):
         self.live_btn.setText("Stop Live")
         self.tabs.setCurrentWidget(self.live_stack)
         self.live_stack.setCurrentWidget(self.live_views_container)
-        self.viewer_status_lbl.setText(
-            f"Live Preview — {mode_choice}" + (" + VIIL Strobe Split" if want_viil else "")
-        )
+        if want_rgb and want_ir and want_viil:
+            status_text = "Live Preview — RGB • IR Reflection • VIIL Fluorescence"
+        elif want_rgb and want_ir:
+            status_text = "Live Preview — RGB • IR"
+        elif want_ir and want_viil:
+            status_text = "Live Preview — IR Reflection • VIIL Fluorescence"
+        else:
+            status_text = f"Live Preview — {mode_choice}"
+        self.viewer_status_lbl.setText(status_text)
 
         if want_rgb and rgb_cam and rgb_mode:
             self.live_rgb_canvas.set_placeholder(f"Starting RGB ({rgb_cam.device})...")
@@ -727,23 +741,28 @@ class DualCameraWindow(QMainWindow):
             self.rgb_stream_worker.start()
 
         if want_ir and ir_cam and ir_mode:
-            self.live_ir_canvas.set_placeholder(f"Starting IR ({ir_cam.device})...")
-            if want_viil:
-                self.live_viil_canvas.set_placeholder(
-                    "VIIL (waiting for darker strobe frames...)"
+            if same_device:
+                self.live_ir_canvas.set_placeholder("Select a separate IR camera device")
+                if want_viil:
+                    self.live_viil_canvas.set_placeholder("Select a separate IR camera device")
+            else:
+                self.live_ir_canvas.set_placeholder(f"Starting IR ({ir_cam.device})...")
+                if want_viil:
+                    self.live_viil_canvas.set_placeholder(
+                        "VIIL (waiting for darker strobe frames...)"
+                    )
+                self.ir_stream_worker = LiveStreamWorker(
+                    ir_cam.device,
+                    ir_mode,
+                    as_grey=True,
+                    split_strobe=want_viil,
+                    parent=self,
                 )
-            self.ir_stream_worker = LiveStreamWorker(
-                ir_cam.device,
-                ir_mode,
-                as_grey=True,
-                split_strobe=want_viil,
-                parent=self,
-            )
-            self.ir_stream_worker.frame_ready.connect(self._on_live_ir_frame)
-            if want_viil:
-                self.ir_stream_worker.viil_frame_ready.connect(self._on_live_viil_frame)
-            self.ir_stream_worker.failed.connect(lambda m: self._on_stream_failed("IR", m))
-            self.ir_stream_worker.start()
+                self.ir_stream_worker.frame_ready.connect(self._on_live_ir_frame)
+                if want_viil:
+                    self.ir_stream_worker.viil_frame_ready.connect(self._on_live_viil_frame)
+                self.ir_stream_worker.failed.connect(lambda m: self._on_stream_failed("IR", m))
+                self.ir_stream_worker.start()
 
         self.statusBar().showMessage(f"Live preview active ({mode_choice})")
 

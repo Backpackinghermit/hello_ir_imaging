@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -12,7 +13,7 @@ import numpy as np
 from PIL import Image
 from PyQt6.QtWidgets import QApplication
 
-from hello_ir.camera.models import CameraMode, CapturePairResult
+from hello_ir.camera.models import CameraDevice, CameraMode, CapturePairResult
 from hello_ir.camera.strobe import analyze_ir_candidates
 from hello_ir.imaging.overlay import OVERLAY_MODES
 from hello_ir.imaging.spectral import CHANNEL_PRESETS, VIIL_CHANNEL_PRESETS
@@ -184,6 +185,84 @@ class TestUISmoke(unittest.TestCase):
         dlg = IrFramePickerDialog(frame_set)
         self.assertEqual(dlg.selected_key, "flash_on")
         dlg.close()
+
+    def test_live_preview_defaults_to_all_three_views(self) -> None:
+        win = DualCameraWindow(auto_discover=False)
+        win.show()
+        self.assertEqual(win.live_mode_combo.currentText(), "All Live")
+
+        rgb_cam = CameraDevice(
+            device="/dev/video0",
+            name="Test RGB",
+            card="Test RGB",
+            bus_info="usb-1",
+            is_ir=False,
+            modes=[CameraMode("MJPG", 640, 360)],
+        )
+        ir_cam = CameraDevice(
+            device="/dev/video2",
+            name="Test IR",
+            card="Test IR",
+            bus_info="usb-1",
+            is_ir=True,
+            modes=[CameraMode("GREY", 640, 360)],
+        )
+
+        win.rgb_combo.addItem(rgb_cam.label, rgb_cam)
+        win.ir_combo.addItem(ir_cam.label, ir_cam)
+        win._on_rgb_camera_changed()
+        win._on_ir_camera_changed()
+
+        with patch("hello_ir.ui.main_window.LiveStreamWorker.start") as mock_start:
+            win.start_live_stream()
+            self.app.processEvents()
+
+            self.assertFalse(win.live_rgb_canvas.isHidden())
+            self.assertFalse(win.live_ir_canvas.isHidden())
+            self.assertFalse(win.live_viil_canvas.isHidden())
+            self.assertIsNotNone(win.rgb_stream_worker)
+            self.assertIsNotNone(win.ir_stream_worker)
+            assert win.ir_stream_worker is not None
+            self.assertTrue(win.ir_stream_worker.split_strobe)
+            self.assertEqual(mock_start.call_count, 2)
+            self.assertEqual(
+                win.viewer_status_lbl.text(),
+                "Live Preview — RGB • IR Reflection • VIIL Fluorescence",
+            )
+
+            # Unchecking VIIL hides the VIIL pane and disables strobe splitting
+            mock_start.reset_mock()
+            win.viil_mode_cb.setChecked(False)
+            self.app.processEvents()
+
+            self.assertFalse(win.live_rgb_canvas.isHidden())
+            self.assertFalse(win.live_ir_canvas.isHidden())
+            self.assertTrue(win.live_viil_canvas.isHidden())
+            self.assertIsNotNone(win.rgb_stream_worker)
+            self.assertIsNotNone(win.ir_stream_worker)
+            assert win.ir_stream_worker is not None
+            self.assertFalse(win.ir_stream_worker.split_strobe)
+            self.assertEqual(mock_start.call_count, 2)
+            self.assertEqual(win.viewer_status_lbl.text(), "Live Preview — RGB • IR")
+
+            # Same device for RGB and IR should not launch a competing IR stream worker
+            win.stop_live_stream()
+            win.viil_mode_cb.setChecked(True)
+            win.ir_combo.blockSignals(True)
+            win.ir_combo.clear()
+            win.ir_combo.addItem(rgb_cam.label, rgb_cam)
+            win.ir_combo.blockSignals(False)
+            win._on_ir_camera_changed()
+            mock_start.reset_mock()
+            win.start_live_stream()
+            self.app.processEvents()
+
+            self.assertIsNotNone(win.rgb_stream_worker)
+            self.assertIsNone(win.ir_stream_worker)
+            self.assertEqual(mock_start.call_count, 1)
+
+        win.stop_live_stream()
+        win.close()
 
 
 if __name__ == "__main__":
